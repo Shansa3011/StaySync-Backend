@@ -54,32 +54,36 @@ PostgreSQL is the configured database. Although the Maven project also includes 
 
 StaySync is a **single deployable Spring Boot application** organized into controller, service, repository and domain layers. It is not a microservices system. PostgreSQL is the source of truth for booking and inventory data; Stripe is an external payment service.
 
-```mermaid
-flowchart TB
-    C[Guest / manager client]
-    subgraph APP[StaySync Spring Boot application]
-        S[Spring Security and JWT filter]
-        R[REST controllers]
-        B[Business services]
-        P[Pricing engine]
-        J[Scheduled price updater]
-        D[Spring Data JPA repositories]
-        A[DTOs and response / exception advice]
-        S --> R
-        R --> B
-        B --> P
-        B --> D
-        J --> P
-        J --> D
-        R -.-> A
-    end
-    DB[(PostgreSQL)]
-    ST[Stripe Checkout API]
-    C -->|HTTP / JSON + bearer token| S
-    D -->|JPA / Hibernate| DB
-    B -->|Create session / request refund| ST
-    ST -->|Signed payment webhook| S
-    C -.->|Hosted checkout| ST
+```text
+Guest / manager client
+        |
+        | HTTP / JSON + bearer token
+        v
++---------------------------------------------------------+
+| StaySync Spring Boot application                        |
+|                                                         |
+| Spring Security / JWT filter                            |
+|        |                                                |
+|        v                                                |
+| REST controllers -----> DTOs / response / error advice  |
+|        |                                                |
+|        v                                                |
+| Business services ----> Pricing engine                  |
+|        |                     ^                          |
+|        |                     |                          |
+|        |                Scheduled price updater         |
+|        |                     |                          |
+|        v                     v                          |
+| Spring Data JPA repositories                            |
++-------------------------|-------------------------------+
+                          | JPA / Hibernate
+                          v
+                      PostgreSQL
+
+External payment integration:
+  Business services  --> Stripe API (checkout / refunds)
+  Guest client       --> Stripe hosted checkout
+  Stripe             --> Security filter (signed webhook)
 ```
 
 ### Architecture decisions
@@ -98,15 +102,26 @@ flowchart TB
 
 ### 1. Hotel onboarding and availability
 
-```mermaid
-flowchart LR
-    A[Manager creates hotel] --> B[Hotel initially inactive]
-    B --> C[Manager creates room types]
-    C --> D[Manager activates hotel]
-    D --> E[Generate daily inventory for next year]
-    E --> F[Hourly price update]
-    F --> G[Daily hotel minimum-price records]
-    G --> H[Hotel discovery API]
+```text
+Manager creates hotel (inactive)
+        |
+        v
+Manager creates room types
+        |
+        v
+Manager activates hotel
+        |
+        v
+Generate daily inventory for the next year
+        |
+        v
+Hourly pricing update
+        |
+        v
+Daily hotel minimum-price records
+        |
+        v
+Hotel discovery API
 ```
 
 - Creating a hotel associates it with the current manager and marks it inactive.
@@ -145,13 +160,20 @@ sequenceDiagram
 
 The usual booking progression is:
 
-```mermaid
-stateDiagram-v2
-    [*] --> RESERVED
-    RESERVED --> GUESTS_ADDED: Add guests
-    GUESTS_ADDED --> PAYMENT_PENDING: Create checkout session
-    PAYMENT_PENDING --> CONFIRMED: Successful checkout webhook
-    CONFIRMED --> CANCELLED: Cancel and request Stripe refund
+```text
+RESERVED
+    | Add guests
+    v
+GUESTS_ADDED
+    | Create checkout session
+    v
+PAYMENT_PENDING
+    | Successful checkout webhook
+    v
+CONFIRMED
+    | Cancel and request Stripe refund
+    v
+CANCELLED
 ```
 
 The diagram describes the intended happy path. The current implementation checks for a ten-minute reservation age when adding guests or initiating payment; it does not automatically expire and release abandoned reservations. Cancellation is available for confirmed bookings and requests a Stripe refund along with an inventory update.
@@ -179,13 +201,14 @@ During initialization, the repository uses `PESSIMISTIC_WRITE` locking on eligib
 
 The pricing engine composes multiple rules around the same `PricingStrategy` interface rather than hardcoding all modifiers in the booking service.
 
-```mermaid
-flowchart LR
-    A[Base room price] --> B[Surge factor]
-    B --> C[Occupancy rule]
-    C --> D[Urgency rule]
-    D --> E[Holiday rule]
-    E --> F[Calculated daily price]
+```text
+Base room price
+    |
+    v
+Surge factor --> Occupancy rule --> Urgency rule --> Holiday rule
+                                                         |
+                                                         v
+                                                Calculated daily price
 ```
 
 | Rule | Current behavior |
@@ -204,83 +227,32 @@ The reservation amount is calculated as the sum of the dynamically calculated da
 
 The following diagram shows the principal persisted domain relationships. User roles are stored as an element collection; hotel contact information is embedded in the hotel entity.
 
-```mermaid
-erDiagram
-    APP_USER ||--o{ HOTEL : owns
-    APP_USER ||--o{ BOOKING : places
-    APP_USER ||--o{ GUEST : registers
-    HOTEL ||--o{ ROOM : contains
-    HOTEL ||--o{ INVENTORY : tracks
-    ROOM ||--o{ INVENTORY : has_daily_stock
-    HOTEL ||--o{ HOTEL_MIN_PRICE : has_daily_prices
-    HOTEL ||--o{ BOOKING : receives
-    ROOM ||--o{ BOOKING : reserved_for
-    BOOKING ||--o{ BOOKING_GUEST : includes
-    GUEST ||--o{ BOOKING_GUEST : joins
-
-    APP_USER {
-        bigint id PK
-        string email UK
-        string password
-        string name
-    }
-    HOTEL {
-        bigint id PK
-        bigint owner_id FK
-        string name
-        string city
-        boolean active
-    }
-    ROOM {
-        bigint id PK
-        bigint hotel_id FK
-        string type
-        decimal base_price
-        int capacity
-        int total_count
-    }
-    INVENTORY {
-        bigint id PK
-        bigint hotel_id FK
-        bigint room_id FK
-        date date
-        int total_count
-        int reserved_count
-        int booked_count
-        decimal price
-        decimal surge_factor
-        boolean closed
-    }
-    HOTEL_MIN_PRICE {
-        bigint id PK
-        bigint hotel_id FK
-        date date
-        decimal price
-    }
-    BOOKING {
-        bigint id PK
-        bigint hotel_id FK
-        bigint room_id FK
-        bigint user_id FK
-        date check_in_time
-        date check_out_time
-        int rooms_count
-        decimal amount
-        string booking_status
-        string payment_session_id UK
-    }
-    GUEST {
-        bigint id PK
-        bigint user_id FK
-        string name
-        string gender
-        int age
-    }
-    BOOKING_GUEST {
-        bigint booking_id FK
-        bigint guest_id FK
-    }
+```text
+APP_USER       1 ---- 0..* HOTEL          (owns)
+APP_USER       1 ---- 0..* BOOKING        (places)
+APP_USER       1 ---- 0..* GUEST          (registers)
+HOTEL          1 ---- 0..* ROOM           (contains)
+HOTEL          1 ---- 0..* INVENTORY      (tracks)
+ROOM           1 ---- 0..* INVENTORY      (daily stock)
+HOTEL          1 ---- 0..* HOTEL_MIN_PRICE (daily prices)
+HOTEL          1 ---- 0..* BOOKING        (receives)
+ROOM           1 ---- 0..* BOOKING        (reserved for)
+BOOKING        1 ---- 0..* BOOKING_GUEST  (includes)
+GUEST          1 ---- 0..* BOOKING_GUEST  (joins)
 ```
+
+**Principal entity fields**
+
+| Entity | Fields (PK = primary key, FK = foreign key, UK = unique key) |
+| --- | --- |
+| APP_USER | `id` (bigint, PK), `email` (string, UK), `password` (string), `name` (string) |
+| HOTEL | `id` (bigint, PK), `owner_id` (bigint, FK), `name` (string), `city` (string), `active` (boolean) |
+| ROOM | `id` (bigint, PK), `hotel_id` (bigint, FK), `type` (string), `base_price` (decimal), `capacity` (int), `total_count` (int) |
+| INVENTORY | `id` (bigint, PK), `hotel_id` (bigint, FK), `room_id` (bigint, FK), `date` (date), `total_count` (int), `reserved_count` (int), `booked_count` (int), `price` (decimal), `surge_factor` (decimal), `closed` (boolean) |
+| HOTEL_MIN_PRICE | `id` (bigint, PK), `hotel_id` (bigint, FK), `date` (date), `price` (decimal) |
+| BOOKING | `id` (bigint, PK), `hotel_id` (bigint, FK), `room_id` (bigint, FK), `user_id` (bigint, FK), `check_in_time` (date), `check_out_time` (date), `rooms_count` (int), `amount` (decimal), `booking_status` (string), `payment_session_id` (string, UK) |
+| GUEST | `id` (bigint, PK), `user_id` (bigint, FK), `name` (string), `gender` (string), `age` (int) |
+| BOOKING_GUEST | `booking_id` (bigint, FK), `guest_id` (bigint, FK) |
 
 Key persistence constraints include unique user email addresses, unique payment session IDs and the composite uniqueness constraint on daily inventory. Booking guests are linked through a many-to-many join table (`booking_guest`).
 
